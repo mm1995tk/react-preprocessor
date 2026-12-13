@@ -594,17 +594,21 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how to contribute.
 
 ### Publishing
 
-Only `packages/react-preprocessor` is published. A release is cut by pushing a tag; CI does the rest.
+Only `packages/react-preprocessor` is published. A release is cut by running the `Release` workflow
+(`.github/workflows/release.yml`) from `main`:
 
-1. Bump `version` in `packages/react-preprocessor/package.json` and merge it to `main`.
-2. Tag that commit and push the tag:
+```sh
+gh workflow run release.yml -f bump=<patch|minor|major> [-f ref=<sha>]
+```
 
-   ```sh
-   git tag v<version> && git push origin v<version>
-   ```
+`ref` is the commit to release, an ancestor of `main` (empty for the head of `main`). The workflow
+counts the next version from the latest `v*` tag, writes it to `packages/react-preprocessor/package.json`,
+runs `pnpm check`, inspects the tarball with publint and Are the Types Wrong, commits the version on top
+of `ref`, pushes only the tag `v<version>`, and publishes that tarball to npm.
 
-3. The `Release` workflow (`.github/workflows/release.yml`) checks that the tag matches the version,
-   runs `pnpm check`, inspects the tarball with publint and Are the Types Wrong, and publishes to npm.
+The tags are the source of truth for the version. The version commit is not merged into `main` (the
+ruleset on `main` allows changes only through pull requests), so `version` in
+`packages/react-preprocessor/package.json` stays `0.0.0-dev` on `main`. Do not bump it by hand.
 
 The workflow authenticates with npm [Trusted Publishing](https://docs.npmjs.com/trusted-publishers),
 so no token is stored in the repository.
@@ -626,8 +630,8 @@ To inspect what would be published without releasing:
 ```sh
 cd packages/react-preprocessor
 pnpm pack --pack-destination /tmp
-pnpm exec publint /tmp/react-preprocessor-<version>.tgz
-pnpm exec attw --profile esm-only /tmp/react-preprocessor-<version>.tgz
+pnpm exec publint /tmp/react-preprocessor-0.0.0-dev.tgz
+pnpm exec attw --profile esm-only /tmp/react-preprocessor-0.0.0-dev.tgz
 ```
 
 ## License
