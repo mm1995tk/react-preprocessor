@@ -3,8 +3,8 @@ name: flake.lock を更新する
 # 依存を前に進める。日次だけで、push では走らせない。
 # mm1995tk/shijimi-editor の update-flake.yml と同じ形。
 #
-# main はルールセットで PR と検査 check を必須にしているので、GitHub Actions をその例外に入れて、
-# ここから main に直に push する。代わりに、ci.yml の check と同じ検査をここで回し、通ったときだけ push する。
+# main に直に push する（main の保護は削除と force push の禁止だけで、shijimi-editor と同じ）。
+# push は PR の検査を通らないので、ci.yml の check と同じ検査をここで回し、通ったときだけ push する。
 #
 # 更新後に整形も行う。nixpkgs が動くと treefmt / nixfmt の出力が変わりうるため。
 on:
