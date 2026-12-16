@@ -31,6 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       changed: ${{ steps.patch.outputs.changed }}
+      sha256: ${{ steps.patch.outputs.sha256 }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -44,17 +45,28 @@ jobs:
       - name: nix fmt で整形する
         run: nix fmt
 
-      # push する変更は、ここまでの差分だけにする。検査より前に取るので、検査の step が変えたファイルは入らない
+      # push する変更は、ここまでの差分だけにする。patch の sha256 を job の output に出し、
+      # push の job は、受け取った patch がこの step の作ったものと同じかを確かめてから当てる
       - name: 差分を patch にする
         id: patch
         run: |
           git diff --binary > "$RUNNER_TEMP/update.patch"
           if [ -s "$RUNNER_TEMP/update.patch" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "sha256=$(sha256sum "$RUNNER_TEMP/update.patch" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
           else
             echo "no changes"
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
+
+      # 検査より前に上げる。検査が落ちれば push の job は走らないので、先に上げても push はされない
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.patch.outputs.changed == 'true'
+        with:
+          name: update-patch
+          path: ${{ runner.temp }}/update.patch
+          if-no-files-found: error
+          retention-days: 1
 
       # 更新した依存で ci.yml の check と同じ検査が通らなければ、push の job まで進まずに落ちる。
       # main を壊さないため。落ちた日は Actions の失敗通知で気づける。
@@ -66,14 +78,6 @@ jobs:
           nix develop -c pnpm check
           nix develop -c pnpm -F @examples/counter build
           nix develop -c pnpm -F website build
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.patch.outputs.changed == 'true'
-        with:
-          name: update-patch
-          path: ${{ runner.temp }}/update.patch
-          if-no-files-found: error
-          retention-days: 1
 
   # update が作った patch を当てて push する。リポジトリのコードも依存もここでは動かさない
   push:
@@ -97,7 +101,10 @@ jobs:
           GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
           GIT_COMMITTER_NAME: github-actions[bot]
           GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          EXPECTED_SHA256: ${{ needs.update.outputs.sha256 }}
         run: |
+          # update の patch を作った step が出した sha256 と違えば、当てずに落とす
+          echo "$EXPECTED_SHA256  $RUNNER_TEMP/patch/update.patch" | sha256sum --check --strict
           git apply --index "$RUNNER_TEMP/patch/update.patch"
           # 更新と整形が変えうるのは flake.lock と、. で始まるディレクトリの外の *.nix だけ（flake-fmt.nix の整形は nixfmt だけ）。
           # それ以外のファイルを変える patch は push しない。整形の対象を増やしたら、ここも合わせて直す
