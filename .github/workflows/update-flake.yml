@@ -1,19 +1,24 @@
 name: flake.lock を更新する
 
 # 依存を前に進める。日次だけで、push では走らせない。
-# mm1995tk/shijimi-editor の update-flake.yml と同じ形。
 #
-# main に直に push する（main の保護は削除と force push の禁止だけで、shijimi-editor と同じ）。
+# main に直に push する（main の保護は削除と force push の禁止だけ）。
 # push は PR の検査を通らないので、ci.yml の check と同じ検査をここで回し、通ったときだけ push する。
 #
 # 更新後に整形も行う。nixpkgs が動くと treefmt / nixfmt の出力が変わりうるため。
+#
+# release.yml の check と tag と同じく、job を 2 つに分ける。
+# - update: 読み取りの権限だけで、更新・整形・検査をする。変更は patch にして artifact で渡す。
+# - push: 書き込みの権限を持つのはこの job だけ。patch を当てて commit・push するだけで、
+#   Nix も pnpm も入れず、リポジトリのコードも依存も動かさない。
 on:
   workflow_dispatch:
   schedule:
     - cron: "0 21 * * *"
 
+# すべての job の既定。push だけが書き込みを求める
 permissions:
-  contents: write
+  contents: read
 
 # main への push を奪い合わないよう直列化する。
 concurrency:
@@ -21,10 +26,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # 依存を入れて動かすので、push できないようにしておく
   update:
     runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.patch.outputs.changed }}
+      sha256: ${{ steps.patch.outputs.sha256 }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
 
       # nixpkgs だけを上げる。ほかの input は今までどおり手で上げる
@@ -34,9 +45,33 @@ jobs:
       - name: nix fmt で整形する
         run: nix fmt
 
-      # 更新した依存で ci.yml の check と同じ検査が通らなければ、commit せずに落とす。
+      # push する変更は、ここまでの差分だけにする。patch の sha256 を job の output に出し、
+      # push の job は、受け取った patch がこの step の作ったものと同じかを確かめてから当てる
+      - name: 差分を patch にする
+        id: patch
+        run: |
+          git diff --binary > "$RUNNER_TEMP/update.patch"
+          if [ -s "$RUNNER_TEMP/update.patch" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "sha256=$(sha256sum "$RUNNER_TEMP/update.patch" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          else
+            echo "no changes"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 検査より前に上げる。検査が落ちれば push の job は走らないので、先に上げても push はされない
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.patch.outputs.changed == 'true'
+        with:
+          name: update-patch
+          path: ${{ runner.temp }}/update.patch
+          if-no-files-found: error
+          retention-days: 1
+
+      # 更新した依存で ci.yml の check と同じ検査が通らなければ、push の job まで進まずに落ちる。
       # main を壊さないため。落ちた日は Actions の失敗通知で気づける。
       - name: ci.yml の check と同じ検査が通ることを確かめる
+        if: steps.patch.outputs.changed == 'true'
         run: |
           nix flake check --print-build-logs
           nix develop -c pnpm install --frozen-lockfile
@@ -44,18 +79,44 @@ jobs:
           nix develop -c pnpm -F @examples/counter build
           nix develop -c pnpm -F website build
 
-      - name: commit して push する
+  # update が作った patch を当てて push する。リポジトリのコードも依存もここでは動かさない
+  push:
+    needs: update
+    if: needs.update.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # update が検査したのと同じ commit に当てる。main が先に進んでいたら push は fast-forward にならずに落ちる
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: update-patch
+          path: ${{ runner.temp }}/patch
+      - name: patch を当てて commit し、push する
         env:
           GIT_AUTHOR_NAME: github-actions[bot]
           GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
           GIT_COMMITTER_NAME: github-actions[bot]
           GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          EXPECTED_SHA256: ${{ needs.update.outputs.sha256 }}
         run: |
-          git add flake.lock
-          git add -u
+          # update の patch を作った step が出した sha256 と違えば、当てずに落とす
+          echo "$EXPECTED_SHA256  $RUNNER_TEMP/patch/update.patch" | sha256sum --check --strict
+          git apply --index "$RUNNER_TEMP/patch/update.patch"
+          # 更新と整形が変えうるのは flake.lock と、. で始まるディレクトリの外の *.nix だけ（flake-fmt.nix の整形は nixfmt だけ）。
+          # それ以外のファイルを変える patch は push しない。整形の対象を増やしたら、ここも合わせて直す
+          unexpected=$(git diff --cached --name-only | grep -v -x -E 'flake\.lock|([^./][^/]*/)*[^/]+\.nix' || true)
+          if [ -n "$unexpected" ]; then
+            echo "::error::The patch changes files other than flake.lock and *.nix:" >&2
+            echo "$unexpected" >&2
+            exit 1
+          fi
           if git diff --cached --quiet; then
             echo "no changes"
             exit 0
           fi
           git commit -m "Update flake.lock"
-          git push
+          git push origin "HEAD:$GITHUB_REF"
